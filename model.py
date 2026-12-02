@@ -84,17 +84,15 @@ class SelfAttention(nn.Module):
                 v,
                 attn_mask=attn_masks.unsqueeze(1) if attn_masks is not None else None,
                 dropout_p=self.dropout if self.training else 0,
-                is_causal=self.is_causal,
+                is_causal=self.is_causal and attn_masks is None,
             )
         else:
             # manual implementation of attention
             att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-            if self.is_causal:
+            if attn_masks is not None:
+                att = att.masked_fill(~attn_masks[:, None], float('-inf'))
+            elif self.is_causal:
                 att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf'))
-            elif attn_masks is not None:
-                att = att.masked_fill(
-                    attn_masks[:, None][:, :, :T, :T] == 0, float('-inf')
-                )
             att = F.softmax(att, dim=-1)
             att = self.attn_dropout(att)
             y = att @ v  # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
@@ -206,42 +204,33 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None, cutoff_idxs=None):
-        assert cutoff_idxs is None or not self.config.is_causal, (
-            'Sequence packing is not implemented for causal models'
-        )
-
+    def forward(self, idx, targets=None, pos=None, seg=None):
+        """
+        idx, targets, pos, seg: (b, t) tensors. targets == -1 is ignored in the loss.
+        seg: segment id per position for sequence packing; a position attends only to
+        positions with the same segment id (and, for causal models, only to earlier
+        ones). pos: position ids (restarting per segment). Without seg the whole row is
+        one sequence and pos defaults to 0..t-1.
+        Returns (logits, loss) where loss is the *sum* over all non-ignored targets;
+        the caller normalizes it by the number of signals.
+        """
         device = idx.device
         b, t = idx.size()
         assert t <= self.config.block_size, (
             f'Cannot forward sequence of length {t}, block size is only {self.config.block_size}'
         )
 
-        if cutoff_idxs is None:
+        if pos is None:
             pos = torch.arange(0, t, dtype=torch.long, device=device)  # shape (t)
+        if seg is None:
             attn_masks = None
-            output_idxs = None
         else:
-            pos = torch.tensor(
-                [
-                    list(range(cutoff_idx)) + list(range(t - cutoff_idx))
-                    for cutoff_idx in cutoff_idxs
-                ],
-                device=device,
-            )
-
-            attn_masks = torch.stack(
-                [
-                    torch.block_diag(
-                        torch.ones((cutoff_idx, cutoff_idx), device=device),
-                        torch.ones((t - cutoff_idx, t - cutoff_idx), device=device),
-                    )
-                    for cutoff_idx in cutoff_idxs
-                ]
-            ).to(device, dtype=torch.bool)
-            output_idxs = torch.tensor(
-                [[cutoff_idx - 1, t - 1] for cutoff_idx in cutoff_idxs]
-            ).to(device)
+            attn_masks = seg[:, :, None] == seg[:, None, :]  # (b, t, t)
+            if self.config.is_causal:
+                attn_masks = (
+                    attn_masks
+                    & torch.ones(t, t, dtype=torch.bool, device=device).tril()
+                )
 
         # forward the GPT model itself
         tok_emb = self.transformer.wte(idx)  # token embeddings of shape (b, t, n_embd)
@@ -252,16 +241,14 @@ class GPT(nn.Module):
         x = self.transformer.ln_f(x)
 
         if targets is not None:
-            # if we are given some desired targets also calculate the loss
-            # logits = self.lm_head(x[:, output_idx, :])
-            if output_idxs is not None:
-                x = torch.take_along_dim(x, output_idxs.unsqueeze(-1), dim=1)
-                targets = torch.take_along_dim(targets, output_idxs, dim=1)
-
+            # if we are given some desired targets also calculate the loss.
+            # the lm_head runs on all positions to keep shapes static for compile
             logits = self.lm_head(x)
-
             loss = F.cross_entropy(
-                logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1
+                logits.view(-1, logits.size(-1)),
+                targets.view(-1),
+                ignore_index=-1,
+                reduction='sum',
             )
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position

@@ -1,0 +1,221 @@
+"""Document-based data loading with sequence packing.
+
+A document with raw tokens s_1..s_n is wrapped as [BOS, s_1, .., s_n, EOS]. Its inputs
+are [BOS, s_1, .., s_n] (m = n + 1 positions) and its targets [s_1, .., s_n, EOS], so
+every document yields exactly m learning signals. Documents with m > block_size are
+dropped at load time.
+
+Causal: documents are greedily packed (in shuffled order) into rows of block_size; the
+model gets per-document causal masks via `seg` (segment id per position) and positions
+that restart at 0 for every document.
+
+Bidirectional: the *same* documents are expanded into all their prefixes
+[BOS, s_1, .., s_{k-1}] (k = 1..m), each predicting the next token from its last
+position only. The prefixes are greedily packed into rows of block_size with a
+block-diagonal mask (again via `seg`), and the rows are split into fixed-size
+micro-batches. A causal batch and its bidirectional expansion therefore contain exactly
+the same set of targets.
+
+All arrays use target -1 and seg -1 for padding.
+"""
+
+import functools
+import os
+import pickle
+
+import numpy as np
+
+
+class DocDataset:
+    def __init__(self, data_dir, split, block_size):
+        self.tokens = np.memmap(
+            os.path.join(data_dir, f'{split}.bin'), dtype=np.uint16, mode='r'
+        )
+        self.offsets = np.load(os.path.join(data_dir, f'{split}_offsets.npy'))
+        assert self.offsets[-1] == len(self.tokens)
+        with open(os.path.join(data_dir, 'meta.pkl'), 'rb') as f:
+            meta = pickle.load(f)
+        self.vocab_size = meta['vocab_size']
+        self.bos_id = meta['bos_id']
+        self.eos_id = meta['eos_id']
+        self.block_size = block_size
+
+        # number of input positions (= number of signals) per document: BOS + tokens
+        self.input_lens = np.diff(self.offsets) + 1
+        self.kept = np.flatnonzero(self.input_lens <= block_size)
+        self.num_docs = len(self.input_lens)
+        self.num_dropped = self.num_docs - len(self.kept)
+
+    def doc(self, i):
+        """Full document [BOS, s_1, .., s_n, EOS] as int64 array of length m + 1."""
+        out = np.empty(self.input_lens[i] + 1, dtype=np.int64)
+        out[0] = self.bos_id
+        out[1:-1] = self.tokens[self.offsets[i] : self.offsets[i + 1]]
+        out[-1] = self.eos_id
+        return out
+
+    def describe(self, split):
+        kept_lens = self.input_lens[self.kept]
+        return (
+            f'{split}: {self.num_docs:,} docs, kept {len(self.kept):,}, dropped '
+            f'{self.num_dropped:,} longer than block_size={self.block_size}; '
+            f'{int(kept_lens.sum()):,} signals'
+        )
+
+
+def pack_rows(lens, block_size):
+    """Greedy packing: returns row boundaries into `lens` (length num_rows + 1)."""
+    bounds = [0]
+    used = 0
+    for i, n in enumerate(lens):
+        if used + n > block_size:
+            bounds.append(i)
+            used = 0
+        used += n
+    if len(lens) > 0:
+        bounds.append(len(lens))
+    return np.asarray(bounds, dtype=np.int64)
+
+
+class Packing:
+    """Documents in `order`, greedily packed into rows, rows grouped into batches."""
+
+    def __init__(self, ds, order, batch_size):
+        self.ds = ds
+        self.order = order
+        self.batch_size = batch_size
+        self.row_bounds = pack_rows(ds.input_lens[order].tolist(), ds.block_size)
+        self.num_rows = len(self.row_bounds) - 1
+        self.num_batches = -(-self.num_rows // batch_size)
+
+    def batch(self, b):
+        """Causal batch b as a list of rows, each row an array of doc ids."""
+        r0 = b * self.batch_size
+        r1 = min(r0 + self.batch_size, self.num_rows)
+        return [
+            self.order[self.row_bounds[r] : self.row_bounds[r + 1]]
+            for r in range(r0, r1)
+        ]
+
+
+def _empty(n_rows, block_size, pad_id):
+    idx = np.full((n_rows, block_size), pad_id, dtype=np.int64)
+    targets = np.full((n_rows, block_size), -1, dtype=np.int64)
+    pos = np.zeros((n_rows, block_size), dtype=np.int64)
+    seg = np.full((n_rows, block_size), -1, dtype=np.int64)
+    return idx, targets, pos, seg
+
+
+def num_signals(ds, rows):
+    return int(sum(ds.input_lens[row].sum() for row in rows))
+
+
+def causal_batch(ds, rows, batch_size):
+    """Arrays (idx, targets, pos, seg) of shape (batch_size, block_size) plus the
+    number of real (non-padding) positions. Missing rows are all padding."""
+    T = ds.block_size
+    idx, targets, pos, seg = _empty(batch_size, T, ds.eos_id)
+    ar = np.arange(T)
+    n_real = 0
+    for r, row in enumerate(rows):
+        p = 0
+        for j, d in enumerate(row):
+            doc = ds.doc(d)
+            m = len(doc) - 1
+            idx[r, p : p + m] = doc[:-1]
+            targets[r, p : p + m] = doc[1:]
+            pos[r, p : p + m] = ar[:m]
+            seg[r, p : p + m] = j
+            p += m
+        n_real += p
+    return (idx, targets, pos, seg), n_real
+
+
+def bidir_microbatches(ds, rows, mb_rows):
+    """Expand the documents of a causal batch into all prefixes, pack them into rows
+    and split into micro-batches of mb_rows rows (last one padded with empty rows).
+    Returns a list of (idx, targets, pos, seg) and the number of real positions."""
+    T = ds.block_size
+    # (doc, k): prefix doc[:k] predicting doc[k], for k = 1..m
+    docs = [ds.doc(d) for row in rows for d in row]
+    chunk_lens = [k for doc in docs for k in range(1, len(doc))]
+    bounds = pack_rows(chunk_lens, T)
+    n_rows = len(bounds) - 1
+    n_rows_padded = max(1, -(-n_rows // mb_rows)) * mb_rows
+
+    idx, targets, pos, seg = _empty(n_rows_padded, T, ds.eos_id)
+    ar = np.arange(T)
+    row, p, c, i = 0, 0, 0, 0  # current row, position in row, chunk in row, chunk
+    for doc in docs:
+        for k in range(1, len(doc)):
+            if i == bounds[row + 1]:
+                row, p, c = row + 1, 0, 0
+            idx[row, p : p + k] = doc[:k]
+            targets[row, p + k - 1] = doc[k]
+            pos[row, p : p + k] = ar[:k]
+            seg[row, p : p + k] = c
+            p, c, i = p + k, c + 1, i + 1
+    n_real = int(sum(chunk_lens))
+
+    mbs = [
+        (
+            idx[s : s + mb_rows],
+            targets[s : s + mb_rows],
+            pos[s : s + mb_rows],
+            seg[s : s + mb_rows],
+        )
+        for s in range(0, n_rows_padded, mb_rows)
+    ]
+    return mbs, n_real
+
+
+class EpochSchedule:
+    """Deterministic epoch-wise shuffling and packing of the training documents.
+
+    One optimizer step consumes `batches_per_step` consecutive causal batches
+    (gradient_accumulation_steps x world_size); rank r gets batches r, r + world_size,
+    ... of each step. Every rank computes the same packing, so each knows the global
+    number of signals per step."""
+
+    def __init__(self, ds, batch_size, batches_per_step, num_epochs, seed):
+        self.ds = ds
+        self.batch_size = batch_size
+        self.batches_per_step = batches_per_step
+        self.num_epochs = num_epochs
+        self.seed = seed
+        self.steps_per_epoch = [
+            -(-self.packing(e).num_batches // batches_per_step)
+            for e in range(num_epochs)
+        ]
+        self.max_iters = sum(self.steps_per_epoch)
+
+    @functools.lru_cache(maxsize=2)
+    def packing(self, epoch):
+        rng = np.random.default_rng([self.seed, 0, epoch])
+        return Packing(self.ds, rng.permutation(self.ds.kept), self.batch_size)
+
+    def locate(self, iter_num):
+        """(epoch, step within epoch) of global step iter_num."""
+        for epoch, n in enumerate(self.steps_per_epoch):
+            if iter_num < n:
+                return epoch, iter_num
+            iter_num -= n
+        raise IndexError('iter_num beyond the last epoch')
+
+    def step(self, iter_num, rank, world_size):
+        """Returns (rank's causal batches, global signals, fractional epoch)."""
+        epoch, s = self.locate(iter_num)
+        packing = self.packing(epoch)
+        b0 = s * self.batches_per_step
+        b1 = min(b0 + self.batches_per_step, packing.num_batches)
+        batches = [packing.batch(b) for b in range(b0, b1)]
+        global_signals = sum(num_signals(self.ds, rows) for rows in batches)
+        epoch_frac = epoch + b1 / packing.num_batches
+        return batches[rank::world_size], global_signals, epoch_frac
+
+
+def fixed_eval_batches(ds, batch_size, eval_iters, seed):
+    """The first eval_iters causal batches of a fixed shuffle (same for every eval)."""
+    rng = np.random.default_rng([seed, 1])
+    packing = Packing(ds, rng.permutation(ds.kept), batch_size)
+    return [packing.batch(b) for b in range(min(eval_iters, packing.num_batches))]

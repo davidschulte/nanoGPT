@@ -16,19 +16,24 @@ $ torchrun --nproc_per_node=8 --nnodes=2 --node_rank=1 --master_addr=123.456.123
 (If your cluster does not have Infiniband interconnect prepend NCCL_IB_DISABLE=1)
 """
 
+import math
 import os
 import time
-import math
-import pickle
 from contextlib import nullcontext
-import random
 
-import numpy as np
 import torch
+from torch.distributed import destroy_process_group, init_process_group
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.distributed import init_process_group, destroy_process_group
 
-from model import GPTConfig, GPT
+from dataloader import (
+    DocDataset,
+    EpochSchedule,
+    bidir_microbatches,
+    causal_batch,
+    fixed_eval_batches,
+    num_signals,
+)
+from model import GPT, GPTConfig
 
 # -----------------------------------------------------------------------------
 # default config values designed to train a gpt2 (124M) on OpenWebText
@@ -37,7 +42,7 @@ is_causal = False
 out_dir = 'out'
 eval_interval = 500
 log_interval = 1
-eval_iters = 128
+eval_iters = 128  # number of fixed causal batches per split used for eval
 eval_only = False  # if True, script exits right after the first eval
 always_save_checkpoint = True  # if True, always save a checkpoint after each eval
 init_from = 'scratch'  # 'scratch' or 'resume' or 'gpt2*'
@@ -45,23 +50,24 @@ init_from = 'scratch'  # 'scratch' or 'resume' or 'gpt2*'
 wandb_log = False  # disabled by default
 wandb_project = 'nanogpt'
 wandb_run_name = 'tiny_causal_5'  # 'run' + str(time.time())
-# data
+# data (vocab_size is read from data/<dataset>/meta.pkl)
 dataset = 'tinystories'
 gradient_accumulation_steps = 1  # used to simulate larger batch sizes
-block_size = 512 + 1
-batch_size = (
-    block_size // 2
-)  # if gradient_accumulation_steps > 1, this is the micro-batch size
-vocab_size = 2**13
+block_size = 512  # row length; documents with more than block_size inputs are dropped
+batch_size = 7  # causal rows per micro-step (packed documents)
+# rows per bidirectional micro-batch (0 = same as batch_size)
+bidir_micro_batch_size = 0
+num_epochs = 1  # training length; max_iters is derived from it
+data_seed = 1337  # seed for the per-epoch document shuffle and the eval subsets
 # model
-n_layer = 4
-n_head = 4
+n_layer = 1
+n_head = 1
+# batch size 16!!!
 n_embd = 384
 dropout = 0.0  # for pretraining 0 is good, for finetuning try 0.1+
 bias = False  # do we use bias inside LayerNorm and Linear layers?
 # adamw optimizer
 learning_rate = 6e-4  # max learning rate
-max_iters = 600000  # total number of training iterations
 weight_decay = 1e-1
 beta1 = 0.9
 beta2 = 0.95
@@ -69,13 +75,13 @@ grad_clip = 1.0  # clip gradients at this value, or disable if == 0.0
 # learning rate decay settings
 decay_lr = True  # whether to decay the learning rate
 warmup_iters = 2000  # how many steps to warm up for
-lr_decay_iters = 600000  # should be ~= max_iters per Chinchilla
+# lr decays until the end of training (lr_decay_iters = max_iters, derived below)
 min_lr = 6e-5  # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
 # DDP settings
 backend = 'nccl'  # 'nccl', 'gloo', etc.
 # system
 device = (
-    'cuda'  # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
+    'mps'  # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 )
 dtype = (
     'bfloat16'
@@ -91,7 +97,9 @@ config_keys = [
 ]
 exec(open('configurator.py').read())  # overrides from command line or config file
 config = {k: globals()[k] for k in config_keys}  # will be useful for logging
-config['is_causal'] = is_causal
+if bidir_micro_batch_size == 0:
+    bidir_micro_batch_size = batch_size
+config['bidir_micro_batch_size'] = bidir_micro_batch_size
 # -----------------------------------------------------------------------------
 
 # various inits, derived attributes, I/O setup
@@ -113,9 +121,8 @@ else:
     # if not ddp, we are running on a single gpu, and one process
     master_process = True
     seed_offset = 0
+    ddp_rank = 0
     ddp_world_size = 1
-tokens_per_iter = gradient_accumulation_steps * ddp_world_size * batch_size * block_size
-print(f'tokens per iteration will be: {tokens_per_iter:,}')
 
 if master_process:
     os.makedirs(out_dir, exist_ok=True)
@@ -135,60 +142,62 @@ ctx = (
     else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 )
 
-# poor man's data loader
+# data: documents packed into rows, see dataloader.py
 data_dir = os.path.join('data', dataset)
-
-
-def get_batch(split):
-    # We recreate np.memmap every batch to avoid a memory leak, as per
-    # https://stackoverflow.com/questions/45132940/numpy-memmap-memory-usage-want-to-iterate-once/61472122#61472122
-    if split == 'train':
-        data = np.memmap(os.path.join(data_dir, 'train.bin'), dtype=np.uint16, mode='r')
-    else:
-        data = np.memmap(os.path.join(data_dir, 'val.bin'), dtype=np.uint16, mode='r')
-    ix = torch.randint(len(data) - block_size, (batch_size,))
-
-    if is_causal:
-        cutoff_idxs = None
-    else:
-        cutoff_idxs = list(range(1, batch_size + 1))
-
-    x = torch.stack(
-        [torch.from_numpy((data[i : i + block_size]).astype(np.int64)) for i in ix]
-    )
-    y = torch.stack(
-        [
-            torch.from_numpy((data[i + 1 : i + 1 + block_size]).astype(np.int64))
-            for i in ix
-        ]
+train_ds = DocDataset(data_dir, 'train', block_size)
+val_ds = DocDataset(data_dir, 'val', block_size)
+schedule = EpochSchedule(
+    train_ds,
+    batch_size,
+    gradient_accumulation_steps * ddp_world_size,  # causal batches per step
+    num_epochs,
+    data_seed,
+)
+max_iters = schedule.max_iters
+lr_decay_iters = max_iters
+config['max_iters'] = max_iters
+eval_sets = {
+    split: (ds, fixed_eval_batches(ds, batch_size, eval_iters, data_seed))
+    for split, ds in [('train', train_ds), ('val', val_ds)]
+}
+if master_process:
+    print(train_ds.describe('train'))
+    print(val_ds.describe('val'))
+    print(
+        f'{num_epochs} epoch(s), steps per epoch {schedule.steps_per_epoch}, '
+        f'max_iters {max_iters}'
     )
 
+
+def microbatches(ds, batches):
+    """Model inputs for a list of causal batches (each a list of rows of doc ids):
+    one micro-batch per causal batch, or the bidirectional expansion of each.
+    Returns the list of (idx, targets, pos, seg) numpy arrays and the number of
+    real (non-padding) positions."""
+    mbs, n_real = [], 0
+    for rows in batches:
+        if is_causal:
+            arrays, r = causal_batch(ds, rows, batch_size)
+            mbs.append(arrays)
+        else:
+            arrays, r = bidir_microbatches(ds, rows, bidir_micro_batch_size)
+            mbs.extend(arrays)
+        n_real += r
+    return mbs, n_real
+
+
+def to_device(arrays):
+    tensors = [torch.from_numpy(a) for a in arrays]
     if device_type == 'cuda':
-        # pin arrays x,y, which allows us to move them to GPU asynchronously (non_blocking=True)
-        x, y = (
-            x.pin_memory().to(device, non_blocking=True),
-            y.pin_memory().to(device, non_blocking=True),
-        )
-    else:
-        x, y = (
-            x.to(device),
-            y.to(device),
-        )
-    return x, y, cutoff_idxs
+        # pin arrays, which allows us to move them to GPU asynchronously
+        return [t.pin_memory().to(device, non_blocking=True) for t in tensors]
+    return [t.to(device) for t in tensors]
 
 
 # init these up here, can override if init_from='resume' (i.e. from a checkpoint)
 iter_num = 0
 best_val_loss = 1e9
-
-# attempt to derive vocab_size from the dataset
-meta_path = os.path.join(data_dir, 'meta.pkl')
-meta_vocab_size = None
-if os.path.exists(meta_path):
-    with open(meta_path, 'rb') as f:
-        meta = pickle.load(f)
-    meta_vocab_size = meta['vocab_size']
-    print(f'found vocab_size = {meta_vocab_size} (inside {meta_path})')
+total_signals = 0  # cumulative number of trained target tokens
 
 # model init
 model_args = dict(
@@ -204,12 +213,7 @@ model_args = dict(
 if init_from == 'scratch':
     # init a new model from scratch
     print('Initializing a new model from scratch')
-    # determine the vocab size we'll use for from-scratch training
-    if meta_vocab_size is None:
-        print(f'defaulting to vocab_size of GPT-2 to vocab size of {vocab_size}')
-    model_args['vocab_size'] = (
-        meta_vocab_size if meta_vocab_size is not None else vocab_size
-    )
+    model_args['vocab_size'] = train_ds.vocab_size
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
 elif init_from == 'resume':
@@ -235,6 +239,7 @@ elif init_from == 'resume':
     model.load_state_dict(state_dict)
     iter_num = checkpoint['iter_num']
     best_val_loss = checkpoint['best_val_loss']
+    total_signals = checkpoint.get('signals', 0)
 elif init_from.startswith('gpt2'):
     print(f'Initializing from OpenAI GPT-2 weights: {init_from}')
     # initialize from OpenAI GPT-2 weights
@@ -273,19 +278,23 @@ if ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
 
 
-# helps estimate an arbitrarily accurate loss over either split using many batches
+# loss per signal on fixed subsets of both splits (same documents at every eval)
 @torch.no_grad()
 def estimate_loss():
     out = {}
     model.eval()
-    for split in ['train', 'val']:
-        losses = torch.zeros(eval_iters)
-        for k in range(eval_iters):
-            X, Y, cutoff_idxs = get_batch(split)
-            with ctx:
-                logits, loss = model(X, Y, cutoff_idxs)
-            losses[k] = loss.item()
-        out[split] = losses.mean()
+    for split, (ds, batches) in eval_sets.items():
+        loss_sum = torch.zeros((), device=device)
+        signals = 0
+        for rows in batches:
+            mbs, _ = microbatches(ds, [rows])
+            for arrays in mbs:
+                X, Y, P, S = to_device(arrays)
+                with ctx:
+                    _, loss = model(X, Y, pos=P, seg=S)
+                loss_sum += loss.float()
+            signals += num_signals(ds, rows)
+        out[split] = loss_sum.item() / signals
     model.train()
     return out
 
@@ -312,11 +321,11 @@ if wandb_log and master_process:
     wandb.init(project=wandb_project, name=wandb_run_name, config=config)
 
 # training loop
-X, Y, cutoff_idxs = get_batch('train')  # fetch the very first batch
 t0 = time.time()
 local_iter_num = 0  # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model  # unwrap DDP container if needed
 running_mfu = -1.0
+epoch = 0.0
 while True:
     # determine and set the learning rate for this iteration
     lr = get_lr(iter_num) if decay_lr else learning_rate
@@ -324,15 +333,18 @@ while True:
         param_group['lr'] = lr
 
     # evaluate the loss on train/val sets and write checkpoints
-    if iter_num % eval_interval == 0 and master_process:
+    if (iter_num % eval_interval == 0 or iter_num == max_iters) and master_process:
         losses = estimate_loss()
         print(
-            f'step {iter_num}: train loss {losses["train"]:.4f}, val loss {losses["val"]:.4f}'
+            f'step {iter_num}: train loss {losses["train"]:.4f}, '
+            f'val loss {losses["val"]:.4f}'
         )
         if wandb_log:
             wandb.log(
                 {
                     'iter': iter_num,
+                    'epoch': epoch,
+                    'signals': total_signals,
                     'train/loss': losses['train'],
                     'val/loss': losses['val'],
                     'lr': lr,
@@ -349,30 +361,41 @@ while True:
                     'iter_num': iter_num,
                     'best_val_loss': best_val_loss,
                     'config': config,
+                    'epoch': epoch,
+                    'signals': total_signals,
                 }
                 print(f'saving checkpoint to {out_dir}')
                 torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
     if iter_num == 0 and eval_only:
         break
+    if iter_num >= max_iters:
+        break
 
-    # forward backward update, with optional gradient accumulation to simulate larger batch size
+    # this rank's causal batches of this step; the loss is normalized by the number of
+    # signals in the whole step (all micro-steps and ranks), same for causal and bidir
+    batches, step_signals, epoch = schedule.step(iter_num, ddp_rank, ddp_world_size)
+    local_signals = sum(num_signals(train_ds, rows) for rows in batches)
+    if not batches:  # last step of an epoch: keep DDP collectives in sync
+        batches = [[]]
+    mbs, n_real = microbatches(train_ds, batches)
+    n_rows = sum(arrays[0].shape[0] for arrays in mbs)
+
+    # forward backward update, with gradient accumulation over the micro-batches
     # and using the GradScaler if data type is float16
-    for micro_step in range(gradient_accumulation_steps):
+    loss_sum = torch.zeros((), device=device)
+    for micro_step, arrays in enumerate(mbs):
         if ddp:
             # in DDP training we only need to sync gradients at the last micro step.
             # the official way to do this is with model.no_sync() context manager, but
             # I really dislike that this bloats the code and forces us to repeat code
             # looking at the source of that context manager, it just toggles this variable
-            model.require_backward_grad_sync = (
-                micro_step == gradient_accumulation_steps - 1
-            )
+            model.require_backward_grad_sync = micro_step == len(mbs) - 1
+        X, Y, P, S = to_device(arrays)
         with ctx:
-            logits, loss = model(X, Y, cutoff_idxs=cutoff_idxs)
-            loss = (
-                loss / gradient_accumulation_steps
-            )  # scale the loss to account for gradient accumulation
-        # immediately async prefetch next batch while model is doing the forward pass on the GPU
-        X, Y, cutoff_idxs = get_batch('train')
+            _, loss = model(X, Y, pos=P, seg=S)
+        loss_sum += loss.detach().float()
+        # DDP averages gradients over ranks, so scale by world size
+        loss = loss * ddp_world_size / step_signals
         # backward pass, with gradient scaling if training in fp16
         scaler.scale(loss).backward()
     # clip the gradient
@@ -384,27 +407,40 @@ while True:
     scaler.update()
     # flush the gradients as soon as we can, no need for this memory anymore
     optimizer.zero_grad(set_to_none=True)
+    total_signals += step_signals
 
     # timing and logging
     t1 = time.time()
     dt = t1 - t0
     t0 = t1
     if iter_num % log_interval == 0 and master_process:
-        # get loss as float. note: this is a CPU-GPU sync point
-        # scale up to undo the division above, approximating the true total loss (exact would have been a sum)
-        lossf = loss.item() * gradient_accumulation_steps
+        # loss per signal on this rank. note: this is a CPU-GPU sync point
+        lossf = loss_sum.item() / max(local_signals, 1)
         if local_iter_num >= 5:  # let the training loop settle a bit
-            mfu = raw_model.estimate_mfu(batch_size * gradient_accumulation_steps, dt)
+            mfu = raw_model.estimate_mfu(n_rows, dt)
             running_mfu = mfu if running_mfu == -1.0 else 0.9 * running_mfu + 0.1 * mfu
+        causal_positions = len(batches) * batch_size * block_size
+        stats = {
+            'epoch': epoch,
+            'signals': total_signals,
+            'compute_tokens': n_rows * block_size,
+            'micro_steps': len(mbs),
+            # padding of the causal layout of these documents
+            'pad_frac/causal': 1 - local_signals / causal_positions,
+        }
+        if not is_causal:
+            stats['pad_frac/bidir'] = 1 - n_real / (n_rows * block_size)
         print(
-            f'iter {iter_num}: loss {lossf:.4f}, time {dt * 1000:.2f}ms, mfu {running_mfu * 100:.2f}%'
+            f'iter {iter_num}: loss {lossf:.4f}, time {dt * 1000:.2f}ms, '
+            f'mfu {running_mfu * 100:.2f}%, epoch {epoch:.3f}, '
+            f'signals {total_signals:,}, micro-steps {len(mbs)}, '
+            f'compute tokens {n_rows * block_size:,}, '
+            + ', '.join(f'{k} {v:.3f}' for k, v in stats.items() if 'pad' in k)
         )
+        if wandb_log:
+            wandb.log({'iter': iter_num, 'train/step_loss': lossf, 'lr': lr, **stats})
     iter_num += 1
     local_iter_num += 1
-
-    # termination conditions
-    if iter_num > max_iters:
-        break
 
 if ddp:
     destroy_process_group()

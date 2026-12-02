@@ -1,10 +1,7 @@
 from transformers import AutoTokenizer
-from datasets import load_dataset
 
 if __name__ == '__main__':
-    raw_dataset = [
-        ' '.join('This is not a love song.' for _ in range(100)) for _ in range(100)
-    ]
+    raw_dataset = ['This is not a love song.' for _ in range(100)]
 
     def batch_iterator(batch_size=8):
         for i in range(0, len(raw_dataset), batch_size):

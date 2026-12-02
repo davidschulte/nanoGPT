@@ -82,6 +82,10 @@ if (
     meta_path = os.path.join('data', checkpoint['config']['dataset'], 'meta.pkl')
     load_meta = os.path.exists(meta_path)
 if load_meta:
+    with open(meta_path, 'rb') as f:
+        # document-based datasets have a meta.pkl without a char vocabulary
+        load_meta = 'stoi' in pickle.load(f)
+if load_meta:
     print(f'Loading meta from {meta_path}...')
     with open(meta_path, 'rb') as f:
         meta = pickle.load(f)
