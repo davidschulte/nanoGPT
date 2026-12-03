@@ -173,10 +173,11 @@ if master_process:
     print(train_ds.describe('train'))
     for split, ds in eval_dss.items():
         print(ds.describe(split))
+    spe = schedule.steps_per_epoch
+    spe_str = str(spe) if len(spe) <= 10 else f'{min(spe)}-{max(spe)}'
     print(
-        f'{num_epochs} epoch(s), steps per epoch {schedule.steps_per_epoch}, '
-        f'max_iters {max_iters} ({max_iters / sum(schedule.steps_per_epoch):.3f} '
-        'of all epochs)'
+        f'{num_epochs} epoch(s), steps per epoch {spe_str}, '
+        f'max_iters {max_iters} ({max_iters / schedule.max_iters:.3f} of all epochs)'
     )
 
 

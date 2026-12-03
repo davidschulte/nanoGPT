@@ -222,7 +222,9 @@ class EpochSchedule:
             -(-self.packing(e).num_batches // batches_per_step)
             for e in range(num_epochs)
         ]
-        self.max_iters = sum(self.steps_per_epoch)
+        # first global step of each epoch (and the total at the end)
+        self.epoch_starts = np.concatenate([[0], np.cumsum(self.steps_per_epoch)])
+        self.max_iters = int(self.epoch_starts[-1])
 
     @functools.lru_cache(maxsize=2)
     def packing(self, epoch):
@@ -231,11 +233,10 @@ class EpochSchedule:
 
     def locate(self, iter_num):
         """(epoch, step within epoch) of global step iter_num."""
-        for epoch, n in enumerate(self.steps_per_epoch):
-            if iter_num < n:
-                return epoch, iter_num
-            iter_num -= n
-        raise IndexError('iter_num beyond the last epoch')
+        if not 0 <= iter_num < self.max_iters:
+            raise IndexError('iter_num beyond the last epoch')
+        epoch = int(np.searchsorted(self.epoch_starts, iter_num, side='right')) - 1
+        return epoch, iter_num - int(self.epoch_starts[epoch])
 
     def step(self, iter_num, rank, world_size):
         """Returns (rank's causal batches, global signals, fractional epoch)."""

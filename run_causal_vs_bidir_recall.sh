@@ -11,6 +11,12 @@
 # length test (its position embeddings are never trained).
 #
 # 48,000 train documents in rows of 64 positions, batch 32: 570 steps per epoch.
+# Long run by default: recall usually sits on a plateau (the models predict the most
+# frequent value of the line) and then jumps once the lookup is learned, which can take
+# very long. NUM_EPOCHS=10000 is ~5.7M steps, meant to be stopped by hand (Ctrl-C; a
+# checkpoint is saved at every eval). The cosine lr decays over all of it, so for the
+# first ~20% of the run the lr stays within ~10% of LEARNING_RATE. For a run that
+# decays fully, set NUM_EPOCHS (or MAX_ITERS) to the length you want.
 #
 # Usage (from anywhere):  ./run_causal_vs_bidir_recall.sh
 # Every variable can be overridden from the environment, e.g.
@@ -24,7 +30,7 @@ export BIDIR_DEVICE=${BIDIR_DEVICE:-cuda:1}
 export RUN_NAME=${RUN_NAME:-recall_l2h4}
 
 export DATASET=recall
-export NUM_EPOCHS=${NUM_EPOCHS:-50}
+export NUM_EPOCHS=${NUM_EPOCHS:-10000}
 export MAX_ITERS=${MAX_ITERS:-0}
 export BLOCK_SIZE=${BLOCK_SIZE:-64}  # >= 51 so that test_len24 is kept
 export BATCH_SIZE=${BATCH_SIZE:-32}
@@ -38,5 +44,6 @@ export WARMUP_ITERS=${WARMUP_ITERS:-200}
 export EVAL_INTERVAL=${EVAL_INTERVAL:-1000}
 # 128 batches cover all of val (~24 batches) and the test sets; train uses ~10,000 docs
 export EVAL_ITERS=${EVAL_ITERS:-128}
+export LOG_INTERVAL=${LOG_INTERVAL:-100}  # train-loss print / wandb log every N steps
 
 exec ./run_causal_vs_bidir.sh

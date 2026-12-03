@@ -50,6 +50,7 @@ MIN_LR=${MIN_LR:-6e-5}
 WARMUP_ITERS=${WARMUP_ITERS:-300}  # ~5% of 5,531 steps (3 epochs)
 EVAL_INTERVAL=${EVAL_INTERVAL:-500}
 EVAL_ITERS=${EVAL_ITERS:-128}
+LOG_INTERVAL=${LOG_INTERVAL:-1}  # steps between train-loss prints / wandb logs
 COMPILE=${COMPILE:-True}
 # ------------------------------------------------------------------------------------
 
@@ -71,6 +72,7 @@ COMMON_ARGS=(
     --warmup_iters="$WARMUP_ITERS"
     --eval_interval="$EVAL_INTERVAL"
     --eval_iters="$EVAL_ITERS"
+    --log_interval="$LOG_INTERVAL"
     --compile="$COMPILE"
     --init_from=scratch
     --wandb_log="$WANDB_LOG"
