@@ -31,6 +31,7 @@ from dataloader import (
     bidir_microbatches,
     causal_batch,
     fixed_eval_batches,
+    num_positions,
     num_signals,
 )
 from model import GPT, GPTConfig
@@ -43,6 +44,8 @@ out_dir = 'out'
 eval_interval = 500
 log_interval = 1
 eval_iters = 128  # number of fixed causal batches per split used for eval
+# eval splits: meta.pkl's eval_splits (default ['val']); the first one picks the best
+# checkpoint. 'train' is always evaluated as well
 eval_only = False  # if True, script exits right after the first eval
 always_save_checkpoint = True  # if True, always save a checkpoint after each eval
 init_from = 'scratch'  # 'scratch' or 'resume' or 'gpt2*'
@@ -147,7 +150,10 @@ ctx = (
 # data: documents packed into rows, see dataloader.py
 data_dir = os.path.join('data', dataset)
 train_ds = DocDataset(data_dir, 'train', block_size)
-val_ds = DocDataset(data_dir, 'val', block_size)
+eval_dss = {
+    split: DocDataset(data_dir, split, block_size) for split in train_ds.eval_splits
+}
+best_split = train_ds.eval_splits[0]  # its loss selects the best checkpoint
 schedule = EpochSchedule(
     train_ds,
     batch_size,
@@ -161,11 +167,12 @@ lr_decay_iters = max_iters
 config['max_iters'] = max_iters
 eval_sets = {
     split: (ds, fixed_eval_batches(ds, batch_size, eval_iters, data_seed))
-    for split, ds in [('train', train_ds), ('val', val_ds)]
+    for split, ds in [('train', train_ds), *eval_dss.items()]
 }
 if master_process:
     print(train_ds.describe('train'))
-    print(val_ds.describe('val'))
+    for split, ds in eval_dss.items():
+        print(ds.describe(split))
     print(
         f'{num_epochs} epoch(s), steps per epoch {schedule.steps_per_epoch}, '
         f'max_iters {max_iters} ({max_iters / sum(schedule.steps_per_epoch):.3f} '
@@ -284,25 +291,29 @@ if ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
 
 
-# loss per signal on fixed subsets of both splits (same documents at every eval)
+# loss and accuracy (argmax == target) per signal on fixed subsets of every eval split
+# (same documents at every eval). For answer-only datasets that is answer accuracy.
 @torch.no_grad()
 def estimate_loss():
-    out = {}
+    losses, accs = {}, {}
     model.eval()
     for split, (ds, batches) in eval_sets.items():
         loss_sum = torch.zeros((), device=device)
+        correct = torch.zeros((), device=device, dtype=torch.long)
         signals = 0
         for rows in batches:
             mbs, _ = microbatches(ds, [rows])
             for arrays in mbs:
                 X, Y, P, S = to_device(arrays)
                 with ctx:
-                    _, loss = model(X, Y, pos=P, seg=S)
+                    logits, loss = model(X, Y, pos=P, seg=S)
                 loss_sum += loss.float()
+                correct += ((logits.argmax(-1) == Y) & (Y != -1)).sum()
             signals += num_signals(ds, rows)
-        out[split] = loss_sum.item() / signals
+        losses[split] = loss_sum.item() / max(signals, 1)
+        accs[split] = correct.item() / max(signals, 1)
     model.train()
-    return out
+    return losses, accs
 
 
 # learning rate decay scheduler (cosine with warmup)
@@ -339,10 +350,13 @@ while True:
 
     # evaluate the loss on train/val sets and write checkpoints
     if (iter_num % eval_interval == 0 or iter_num == max_iters) and master_process:
-        losses = estimate_loss()
+        losses, accs = estimate_loss()
         print(
-            f'step {iter_num}: train loss {losses["train"]:.4f}, '
-            f'val loss {losses["val"]:.4f}'
+            f'step {iter_num}: '
+            + ', '.join(
+                f'{split} loss {losses[split]:.4f} acc {accs[split]:.4f}'
+                for split in losses
+            )
         )
         if wandb_log:
             wandb.log(
@@ -350,14 +364,14 @@ while True:
                     'iter': iter_num,
                     'epoch': epoch,
                     'signals': total_signals,
-                    'train/loss': losses['train'],
-                    'val/loss': losses['val'],
+                    **{f'{split}/loss': v for split, v in losses.items()},
+                    **{f'{split}/acc': v for split, v in accs.items()},
                     'lr': lr,
                     'mfu': running_mfu * 100,  # convert to percentage
                 }
             )
-        if losses['val'] < best_val_loss or always_save_checkpoint:
-            best_val_loss = losses['val']
+        if losses[best_split] < best_val_loss or always_save_checkpoint:
+            best_val_loss = losses[best_split]
             if iter_num > 0:
                 checkpoint = {
                     'model': raw_model.state_dict(),
@@ -380,6 +394,7 @@ while True:
     # signals in the whole step (all micro-steps and ranks), same for causal and bidir
     batches, step_signals, epoch = schedule.step(iter_num, ddp_rank, ddp_world_size)
     local_signals = sum(num_signals(train_ds, rows) for rows in batches)
+    local_positions = sum(num_positions(train_ds, rows) for rows in batches)
     if not batches:  # last step of an epoch: keep DDP collectives in sync
         batches = [[]]
     mbs, n_real = microbatches(train_ds, batches)
@@ -431,7 +446,7 @@ while True:
             'compute_tokens': n_rows * block_size,
             'micro_steps': len(mbs),
             # padding of the causal layout of these documents
-            'pad_frac/causal': 1 - local_signals / causal_positions,
+            'pad_frac/causal': 1 - local_positions / causal_positions,
         }
         if not is_causal:
             stats['pad_frac/bidir'] = 1 - n_real / (n_rows * block_size)

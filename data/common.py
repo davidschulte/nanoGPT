@@ -5,6 +5,12 @@ Each split is stored as
 - {split}_offsets.npy: int64 document boundaries, length num_docs + 1, so document i
   is tokens[offsets[i]:offsets[i + 1]]
 and meta.pkl holds vocab_size, bos_id and eos_id. BOS/EOS are added at load time.
+
+Optional meta keys (see dataloader.DocDataset):
+- target: 'all' (default; language modelling on [BOS] doc [EOS]) or 'last' (only the
+  last token of each document is predicted, from the tokens before it; no BOS/EOS)
+- pad_id: token id used at padding positions (default: eos_id)
+- eval_splits: splits evaluated during training (default: ['val'])
 """
 
 import os
@@ -14,13 +20,17 @@ import numpy as np
 from tqdm import tqdm
 
 
-def write_meta(out_dir, tokenizer):
+def write_meta(out_dir, tokenizer, extra=None):
     meta = {
         'vocab_size': len(tokenizer),
         'bos_id': tokenizer.bos_token_id,
         'eos_id': tokenizer.eos_token_id,
+        **(extra or {}),
     }
-    assert meta['bos_id'] is not None and meta['eos_id'] is not None
+    if meta.get('target', 'all') == 'all':
+        assert meta['bos_id'] is not None and meta['eos_id'] is not None
+    else:
+        assert meta.get('pad_id') is not None
     with open(os.path.join(out_dir, 'meta.pkl'), 'wb') as f:
         pickle.dump(meta, f)
     print(f'wrote meta {meta}')

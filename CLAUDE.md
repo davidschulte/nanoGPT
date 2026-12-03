@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-A research fork of Karpathy's nanoGPT. The upstream GPT-2 code is still here, but the fork adds a **bidirectional (non-causal) training mode** and a document-based data pipeline with sequence packing, used to compare causal vs bidirectional models on small datasets (BabyLM strict-small, TinyStories and a toy "notalovesong" dataset). Commits after `3adf61e` are fork-specific.
+A research fork of Karpathy's nanoGPT. The upstream GPT-2 code is still here, but the fork adds a **bidirectional (non-causal) training mode** and a document-based data pipeline with sequence packing, used to compare causal vs bidirectional models on small datasets (BabyLM strict-small, TinyStories, a toy "notalovesong" dataset and a synthetic associative-recall task, `recall`). Commits after `3adf61e` are fork-specific.
 
 ## Environment & commands
 
@@ -21,6 +21,8 @@ uv run python data/babylm10m/train_tokenizer.py     # -> tokenizers/babylm10m (s
 uv run python -m data.babylm10m.prepare
 uv run python data/notalovesong/train_tokenizer.py  # -> tokenizers/notalovesong
 uv run python -m data.notalovesong.prepare
+uv run python data/recall/train_tokenizer.py        # -> tokenizers/recall (fixed, 38 symbols)
+uv run python -m data.recall.prepare                # from data/recall/*.txt
 
 # training (config: defaults in train.py, then config file, then --key=value overrides)
 uv run python train.py --dataset=babylm10m --is_causal=True --num_epochs=1
@@ -29,6 +31,7 @@ uv run python train.py --dataset=notalovesong --device=cpu --compile=False --blo
 # causal vs bidirectional side by side, one GPU each (prepares missing tokenizer/data first)
 ./run_causal_vs_bidir.sh                 # BabyLM; settings at the top, env overrides
 ./run_causal_vs_bidir_tinystories.sh     # TinyStories, capped at MAX_ITERS=25000 (~0.37 epoch)
+./run_causal_vs_bidir_recall.sh          # recall task (answer-only), cheap for both modes
 ```
 
 Run the tokenizer and prepare scripts from the repo root, because they load tokenizers by the relative path `tokenizers/<name>`. The prepare scripts must run as modules (`-m`) so they can import `data/common.py`. `.bin`, `.pt`, `.npy` and `.pkl` data files are gitignored or untracked.
@@ -39,7 +42,7 @@ Run the tokenizer and prepare scripts from the repo root, because they load toke
 
 ## Data format
 
-`data/common.py` writes, per split, `{split}.bin` (all documents' raw token ids concatenated, uint16, **no** BOS/EOS) and `{split}_offsets.npy` (int64 document boundaries, length num_docs + 1), plus `meta.pkl` (`vocab_size`, `bos_id`, `eos_id`). One dataset row is one document (BabyLM: one utterance). `train.py` takes `vocab_size` from `meta.pkl`. The upstream datasets (openwebtext, shakespeare*) and their `config/` files are not in this format and no longer work with `train.py`.
+`data/common.py` writes, per split, `{split}.bin` (all documents' raw token ids concatenated, uint16, **no** BOS/EOS) and `{split}_offsets.npy` (int64 document boundaries, length num_docs + 1), plus `meta.pkl` (`vocab_size`, `bos_id`, `eos_id`). One dataset row is one document (BabyLM: one utterance). `train.py` takes `vocab_size` from `meta.pkl`. Optional meta keys: `target` (`'all'`, the default, or `'last'`, see below), `pad_id` (token at padding positions, default `eos_id`) and `eval_splits` (default `['val']`). The upstream datasets (openwebtext, shakespeare*) and their `config/` files are not in this format and no longer work with `train.py`.
 
 ## Architecture: causal vs bidirectional
 
@@ -50,9 +53,14 @@ All of the data logic lives in `dataloader.py`.
 - **Bidirectional** (`bidir_microbatches`): the same documents are expanded into all their prefixes `[BOS, s_1..s_{k-1}]` for k = 1..m. Each prefix predicts the next token from its last position only. The prefixes are packed greedily into `block_size` rows with a block-diagonal mask (via `seg`) and split into micro-batches of `bidir_micro_batch_size` rows (0 means `batch_size`; the last one is padded). On BabyLM that is about 30× the compute of causal.
 - So a causal step and the matching bidirectional step have **exactly the same targets**. The loss is the summed cross-entropy (`GPT.forward` returns a sum) divided by the number of signals in the whole step. It is multiplied by world_size because DDP averages gradients.
 - `GPT.forward(idx, targets, pos, seg)`: the mask is `seg_i == seg_j` (and `j <= i` for causal), passed to SDPA as `attn_mask`. Without `seg` (as in `generate`) it falls back to plain `is_causal` SDPA. Padding uses target -1 and seg -1.
-- Eval: `fixed_eval_batches` takes the first `eval_iters` causal batches of a fixed shuffle (`rng([data_seed, 1])`) for both train and val, giving loss per signal.
+- **Answer-only datasets** (`target='last'` in `meta.pkl`, used by `recall`): no BOS/EOS. A document `s_1..s_n` has the inputs `s_1..s_{n-1}` and a single target, `s_n`, at the last position (1 signal per document). In general, the supervised input positions of a document are `t0..m-1` (`DocDataset.first_target`: `t0 = 0` for `'all'`, `m - 1` for `'last'`), and the bidirectional expansion only builds the prefixes that end there. So for `'last'`, causal and bidirectional rows are identical and cost the same; only the mask differs. `ds.signals` (per document) is separate from `ds.input_lens` (positions).
+- Eval: `fixed_eval_batches` takes the first `eval_iters` causal batches of a fixed shuffle (`rng([data_seed, 1])`) for train and for each of `meta['eval_splits']`, giving loss and accuracy (argmax == target) per signal, logged as `{split}/loss` and `{split}/acc`. The first eval split's loss selects the best checkpoint.
 - Logged values: `epoch` (fractional), `signals` (cumulative, identical for causal and bidirectional), `compute_tokens`, `micro_steps`, `pad_frac/causal`, `pad_frac/bidir`.
 - With `n_layer = 1`, causal and bidirectional compute the same function at the prediction position, so their losses are identical. The modes only differ with 2 or more layers.
+
+## Recall dataset
+
+`data/recall/*.txt`: lines like `y 4 n 2 b 1 ? n = 2`: key (a-z, unique per line) / value (0-9) pairs, then `?`, a query key, `=` and the value that followed it. The tokenizer drops the spaces (one token per symbol, no special tokens). `train.txt` has 1-16 pairs per line, and `prepare.py` holds out 2,000 random lines as `val` (short lines also occur in train as duplicates). `test_len{4,8,16,24}` have that many pairs. Inputs are at most 35 positions in train but 51 in `test_len24`, so with learned absolute position embeddings `test_len24` is an out-of-distribution length test. `block_size` must be >= 51 to keep it (the run script uses 64).
 
 ## Known gaps
 

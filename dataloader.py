@@ -16,6 +16,13 @@ block-diagonal mask (again via `seg`), and the rows are split into fixed-size
 micro-batches. A causal batch and its bidirectional expansion therefore contain exactly
 the same set of targets.
 
+Answer-only datasets (meta target='last', e.g. the recall task): a document
+s_1..s_n has no BOS/EOS; its inputs are s_1..s_{n-1} (m = n - 1 positions) and only the
+last position is supervised, with target s_n (one signal per document). In general the
+supervised input positions of a document are t0..m-1 (t0 = 0 for 'all', m - 1 for
+'last'), and the bidirectional expansion only contains the prefixes ending there, so
+for 'last' the causal and bidirectional rows have the same layout.
+
 All arrays use target -1 and seg -1 for padding.
 """
 
@@ -38,28 +45,49 @@ class DocDataset:
         self.vocab_size = meta['vocab_size']
         self.bos_id = meta['bos_id']
         self.eos_id = meta['eos_id']
+        self.pad_id = meta.get('pad_id', self.eos_id)
+        self.target = meta.get('target', 'all')
+        self.eval_splits = meta.get('eval_splits', ['val'])
         self.block_size = block_size
 
-        # number of input positions (= number of signals) per document: BOS + tokens
-        self.input_lens = np.diff(self.offsets) + 1
+        doc_lens = np.diff(self.offsets)
+        if self.target == 'all':
+            # input positions: BOS + tokens, every position is supervised
+            self.input_lens = doc_lens + 1
+            self.signals = self.input_lens
+        elif self.target == 'last':
+            # input positions: all tokens but the last, only the last one supervised
+            assert doc_lens.min() >= 2, 'answer-only documents need >= 2 tokens'
+            self.input_lens = doc_lens - 1
+            self.signals = np.ones_like(self.input_lens)
+        else:
+            raise ValueError(f'unknown target {self.target!r}')
         self.kept = np.flatnonzero(self.input_lens <= block_size)
         self.num_docs = len(self.input_lens)
         self.num_dropped = self.num_docs - len(self.kept)
 
     def doc(self, i):
-        """Full document [BOS, s_1, .., s_n, EOS] as int64 array of length m + 1."""
+        """Full document as int64 array of length m + 1 (inputs doc[:-1], targets
+        doc[1:]): [BOS, s_1, .., s_n, EOS] for target 'all', s_1..s_n for 'last'."""
+        tokens = self.tokens[self.offsets[i] : self.offsets[i + 1]]
+        if self.target == 'last':
+            return tokens.astype(np.int64)
         out = np.empty(self.input_lens[i] + 1, dtype=np.int64)
         out[0] = self.bos_id
-        out[1:-1] = self.tokens[self.offsets[i] : self.offsets[i + 1]]
+        out[1:-1] = tokens
         out[-1] = self.eos_id
         return out
 
+    def first_target(self, m):
+        """t0: first supervised input position of a document with m inputs."""
+        return m - 1 if self.target == 'last' else 0
+
     def describe(self, split):
-        kept_lens = self.input_lens[self.kept]
         return (
             f'{split}: {self.num_docs:,} docs, kept {len(self.kept):,}, dropped '
             f'{self.num_dropped:,} longer than block_size={self.block_size}; '
-            f'{int(kept_lens.sum()):,} signals'
+            f'{int(self.input_lens[self.kept].sum()):,} positions, '
+            f'{int(self.signals[self.kept].sum()):,} signals (target={self.target})'
         )
 
 
@@ -107,6 +135,10 @@ def _empty(n_rows, block_size, pad_id):
 
 
 def num_signals(ds, rows):
+    return int(sum(ds.signals[row].sum() for row in rows))
+
+
+def num_positions(ds, rows):
     return int(sum(ds.input_lens[row].sum() for row in rows))
 
 
@@ -114,7 +146,7 @@ def causal_batch(ds, rows, batch_size):
     """Arrays (idx, targets, pos, seg) of shape (batch_size, block_size) plus the
     number of real (non-padding) positions. Missing rows are all padding."""
     T = ds.block_size
-    idx, targets, pos, seg = _empty(batch_size, T, ds.eos_id)
+    idx, targets, pos, seg = _empty(batch_size, T, ds.pad_id)
     ar = np.arange(T)
     n_real = 0
     for r, row in enumerate(rows):
@@ -122,8 +154,9 @@ def causal_batch(ds, rows, batch_size):
         for j, d in enumerate(row):
             doc = ds.doc(d)
             m = len(doc) - 1
+            t0 = ds.first_target(m)
             idx[r, p : p + m] = doc[:-1]
-            targets[r, p : p + m] = doc[1:]
+            targets[r, p + t0 : p + m] = doc[t0 + 1 :]
             pos[r, p : p + m] = ar[:m]
             seg[r, p : p + m] = j
             p += m
@@ -132,22 +165,24 @@ def causal_batch(ds, rows, batch_size):
 
 
 def bidir_microbatches(ds, rows, mb_rows):
-    """Expand the documents of a causal batch into all prefixes, pack them into rows
-    and split into micro-batches of mb_rows rows (last one padded with empty rows).
-    Returns a list of (idx, targets, pos, seg) and the number of real positions."""
+    """Expand the documents of a causal batch into all prefixes (ending at a supervised
+    position), pack them into rows and split into micro-batches of mb_rows rows (last
+    one padded with empty rows). Returns a list of (idx, targets, pos, seg) and the
+    number of real positions."""
     T = ds.block_size
-    # (doc, k): prefix doc[:k] predicting doc[k], for k = 1..m
+    # (doc, k): prefix doc[:k] predicting doc[k], for k = t0 + 1..m
     docs = [ds.doc(d) for row in rows for d in row]
-    chunk_lens = [k for doc in docs for k in range(1, len(doc))]
+    ks = [range(ds.first_target(len(doc) - 1) + 1, len(doc)) for doc in docs]
+    chunk_lens = [k for doc_ks in ks for k in doc_ks]
     bounds = pack_rows(chunk_lens, T)
     n_rows = len(bounds) - 1
     n_rows_padded = max(1, -(-n_rows // mb_rows)) * mb_rows
 
-    idx, targets, pos, seg = _empty(n_rows_padded, T, ds.eos_id)
+    idx, targets, pos, seg = _empty(n_rows_padded, T, ds.pad_id)
     ar = np.arange(T)
     row, p, c, i = 0, 0, 0, 0  # current row, position in row, chunk in row, chunk
-    for doc in docs:
-        for k in range(1, len(doc)):
+    for doc, doc_ks in zip(docs, ks):
+        for k in doc_ks:
             if i == bounds[row + 1]:
                 row, p, c = row + 1, 0, 0
             idx[row, p : p + k] = doc[:k]
