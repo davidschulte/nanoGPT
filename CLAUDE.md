@@ -17,7 +17,7 @@ uv run ruff format .         # format: single quotes, line length 88
 # data: train a custom BPE tokenizer, then tokenize into the document format
 uv run python data/tinystories/train_tokenizer.py   # -> tokenizers/tinystories (vocab 5000)
 uv run python -m data.tinystories.prepare
-uv run python data/babylm10m/train_tokenizer.py     # -> tokenizers/babylm10m (vocab 5000)
+uv run python data/babylm10m/train_tokenizer.py     # -> tokenizers/babylm10m (script: vocab 2**13; existing tokenizer: 5000)
 uv run python -m data.babylm10m.prepare
 uv run python data/notalovesong/train_tokenizer.py  # -> tokenizers/notalovesong
 uv run python -m data.notalovesong.prepare
@@ -25,6 +25,10 @@ uv run python -m data.notalovesong.prepare
 # training (config: defaults in train.py, then config file, then --key=value overrides)
 uv run python train.py --dataset=babylm10m --is_causal=True --num_epochs=1
 uv run python train.py --dataset=notalovesong --device=cpu --compile=False --block_size=32
+
+# causal vs bidirectional side by side, one GPU each (prepares missing tokenizer/data first)
+./run_causal_vs_bidir.sh                 # BabyLM; settings at the top, env overrides
+./run_causal_vs_bidir_tinystories.sh     # TinyStories, capped at MAX_ITERS=25000 (~0.37 epoch)
 ```
 
 Run the tokenizer and prepare scripts from the repo root, because they load tokenizers by the relative path `tokenizers/<name>`. The prepare scripts must run as modules (`-m`) so they can import `data/common.py`. `.bin`, `.pt`, `.npy` and `.pkl` data files are gitignored or untracked.
@@ -41,7 +45,7 @@ Run the tokenizer and prepare scripts from the repo root, because they load toke
 
 All of the data logic lives in `dataloader.py`.
 - At load time each document is wrapped as `[BOS] s_1..s_n [EOS]`. Its inputs are `[BOS, s_1..s_n]` (m = n + 1 positions) and its targets are `[s_1..s_n, EOS]`, so it gives m signals. Documents with m > `block_size` are dropped when they are loaded (`DocDataset`).
-- **Epochs:** `EpochSchedule` shuffles the kept documents each epoch with `rng([data_seed, 0, epoch])`. It packs them greedily into rows of `block_size` (a new row starts when a document doesn't fit) and groups the rows into causal batches of `batch_size` rows. One optimizer step uses `gradient_accumulation_steps` (total over ranks) consecutive causal batches. Rank r takes batches r, r + world_size, and so on. The last step of an epoch is partial, so every document is seen exactly once. `max_iters` and `lr_decay_iters` are derived from `num_epochs`.
+- **Epochs:** `EpochSchedule` shuffles the kept documents each epoch with `rng([data_seed, 0, epoch])`. It packs them greedily into rows of `block_size` (a new row starts when a document doesn't fit) and groups the rows into causal batches of `batch_size` rows. One optimizer step uses `gradient_accumulation_steps` (total over ranks) consecutive causal batches. Rank r takes batches r, r + world_size, and so on. The last step of an epoch is partial, so every document is seen exactly once. `max_iters` and `lr_decay_iters` are derived from `num_epochs`; `--max_iters=N` (> 0) instead stops after N steps, with the lr decaying to step N.
 - **Causal** (`causal_batch`): one forward per causal batch. `seg` (a segment id per position) and `pos` (restarting at 0 per document) give a per-document causal mask, so there is no attention across documents.
 - **Bidirectional** (`bidir_microbatches`): the same documents are expanded into all their prefixes `[BOS, s_1..s_{k-1}]` for k = 1..m. Each prefix predicts the next token from its last position only. The prefixes are packed greedily into `block_size` rows with a block-diagonal mask (via `seg`) and split into micro-batches of `bidir_micro_batch_size` rows (0 means `batch_size`; the last one is padded). On BabyLM that is about 30× the compute of causal.
 - So a causal step and the matching bidirectional step have **exactly the same targets**. The loss is the summed cross-entropy (`GPT.forward` returns a sum) divided by the number of signals in the whole step. It is multiplied by world_size because DDP averages gradients.

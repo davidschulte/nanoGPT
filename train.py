@@ -58,6 +58,8 @@ batch_size = 7  # causal rows per micro-step (packed documents)
 # rows per bidirectional micro-batch (0 = same as batch_size)
 bidir_micro_batch_size = 0
 num_epochs = 1  # training length; max_iters is derived from it
+# > 0: stop after this many steps (part of the epochs; the lr decays to this step)
+max_iters = 0
 data_seed = 1337  # seed for the per-epoch document shuffle and the eval subsets
 # model
 n_layer = 1
@@ -153,7 +155,8 @@ schedule = EpochSchedule(
     num_epochs,
     data_seed,
 )
-max_iters = schedule.max_iters
+if max_iters <= 0 or max_iters > schedule.max_iters:
+    max_iters = schedule.max_iters
 lr_decay_iters = max_iters
 config['max_iters'] = max_iters
 eval_sets = {
@@ -165,7 +168,8 @@ if master_process:
     print(val_ds.describe('val'))
     print(
         f'{num_epochs} epoch(s), steps per epoch {schedule.steps_per_epoch}, '
-        f'max_iters {max_iters}'
+        f'max_iters {max_iters} ({max_iters / sum(schedule.steps_per_epoch):.3f} '
+        'of all epochs)'
     )
 
 
@@ -198,6 +202,7 @@ def to_device(arrays):
 iter_num = 0
 best_val_loss = 1e9
 total_signals = 0  # cumulative number of trained target tokens
+epoch = 0.0  # fractional epoch after the last completed step
 
 # model init
 model_args = dict(
@@ -240,6 +245,7 @@ elif init_from == 'resume':
     iter_num = checkpoint['iter_num']
     best_val_loss = checkpoint['best_val_loss']
     total_signals = checkpoint.get('signals', 0)
+    epoch = checkpoint.get('epoch', 0.0)
 elif init_from.startswith('gpt2'):
     print(f'Initializing from OpenAI GPT-2 weights: {init_from}')
     # initialize from OpenAI GPT-2 weights
@@ -325,7 +331,6 @@ t0 = time.time()
 local_iter_num = 0  # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model  # unwrap DDP container if needed
 running_mfu = -1.0
-epoch = 0.0
 while True:
     # determine and set the learning rate for this iteration
     lr = get_lr(iter_num) if decay_lr else learning_rate
