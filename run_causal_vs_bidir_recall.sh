@@ -6,14 +6,14 @@
 # Only the answer (the token after '=') is trained on (meta target='last'), so each
 # document is one row segment in both modes: the bidirectional run costs the same as
 # the causal one, and both are cheap. Logged per split: loss and answer accuracy
-# ({split}/acc) for train, val (2,000 lines held out from train.txt) and
+# ({split}/acc) for train, val (valid.txt, 2,000 lines) and
 # test_len{4,8,16,24}. Train has 1-16 pairs, so test_len24 is an out-of-distribution
 # length test (its position embeddings are never trained).
 #
-# 48,000 train documents in rows of 64 positions, batch 32: 570 steps per epoch.
+# 1,000,000 train documents in rows of 64 positions, batch 32: ~11,900 steps per epoch.
 # Long run by default: recall usually sits on a plateau (the models predict the most
 # frequent value of the line) and then jumps once the lookup is learned, which can take
-# very long. NUM_EPOCHS=10000 is ~5.7M steps, meant to be stopped by hand (Ctrl-C; a
+# very long. NUM_EPOCHS=500 is ~6M steps, meant to be stopped by hand (Ctrl-C; a
 # checkpoint is saved at every eval). The cosine lr decays over all of it, so for the
 # first ~20% of the run the lr stays within ~10% of LEARNING_RATE. For a run that
 # decays fully, set NUM_EPOCHS (or MAX_ITERS) to the length you want.
@@ -30,7 +30,7 @@ export BIDIR_DEVICE=${BIDIR_DEVICE:-cuda:1}
 export RUN_NAME=${RUN_NAME:-recall_l2h4}
 
 export DATASET=recall
-export NUM_EPOCHS=${NUM_EPOCHS:-10000}
+export NUM_EPOCHS=${NUM_EPOCHS:-500}
 export MAX_ITERS=${MAX_ITERS:-0}
 export BLOCK_SIZE=${BLOCK_SIZE:-64}  # >= 51 so that test_len24 is kept
 export BATCH_SIZE=${BATCH_SIZE:-32}
@@ -42,7 +42,7 @@ export LEARNING_RATE=${LEARNING_RATE:-1e-3}
 export MIN_LR=${MIN_LR:-1e-4}
 export WARMUP_ITERS=${WARMUP_ITERS:-200}
 export EVAL_INTERVAL=${EVAL_INTERVAL:-1000}
-# 128 batches cover all of val (~24 batches) and the test sets; train uses ~10,000 docs
+# 128 batches cover all of val (~24 batches) and the test sets; train uses ~11,000 docs
 export EVAL_ITERS=${EVAL_ITERS:-128}
 export LOG_INTERVAL=${LOG_INTERVAL:-100}  # train-loss print / wandb log every N steps
 

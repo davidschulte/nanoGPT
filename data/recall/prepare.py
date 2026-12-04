@@ -6,25 +6,31 @@
 # Only the answer (the last token) is trained on: meta target='last', so there is no
 # BOS/EOS, the inputs are everything up to '=' and the single target is the answer.
 #
-# Splits: train / val (val_size random lines held out from train.txt) and the test
-# files test_len{4,8,16,24} (the number is the number of pairs; train has 1-16 pairs,
-# so test_len24 is longer than anything seen in training).
+# Splits: train (train.txt), val (valid.txt, a separate split; only some 1-2 pair lines
+# also occur in train, since there are few such lines) and the test files
+# test_len{4,8,16,24} (the number is the number of pairs; train has 1-16 pairs, so
+# test_len24 is longer than anything seen in training).
 #
 # Run from the repo root, after data/recall/train_tokenizer.py:
 #   uv run python -m data.recall.prepare
 
 import os
 
-import numpy as np
 from datasets import Dataset
 from transformers import AutoTokenizer
 
 from data.common import write_doc_split, write_meta
 
 data_dir = os.path.dirname(__file__)
-test_splits = ['test_len4', 'test_len8', 'test_len16', 'test_len24']
-val_size = 2000
-seed = 1337
+# split name -> txt file (without .txt)
+files = {
+    'train': 'train',
+    'val': 'valid',
+    'test_len4': 'test_len4',
+    'test_len8': 'test_len8',
+    'test_len16': 'test_len16',
+    'test_len24': 'test_len24',
+}
 
 
 def read_lines(name):
@@ -46,15 +52,7 @@ def read_lines(name):
 if __name__ == '__main__':
     tokenizer = AutoTokenizer.from_pretrained('tokenizers/recall')
 
-    train_lines = read_lines('train')
-    perm = np.random.default_rng(seed).permutation(len(train_lines))
-    val_idx = set(perm[:val_size].tolist())
-    splits = {
-        'train': [s for i, s in enumerate(train_lines) if i not in val_idx],
-        'val': [s for i, s in enumerate(train_lines) if i in val_idx],
-    }
-    for name in test_splits:
-        splits[name] = read_lines(name)
+    splits = {name: read_lines(f) for name, f in files.items()}
 
     train_set = set(splits['train'])
     for name, lines in splits.items():
@@ -62,21 +60,21 @@ if __name__ == '__main__':
             n = sum(line in train_set for line in lines)
             print(f'{name}: {len(lines):,} lines, {n:,} also in train')
 
-    def tokenize(example):
-        ids = tokenizer.encode(example['text'], add_special_tokens=False)
-        return {'ids': ids, 'len': len(ids)}
+    def tokenize(batch):
+        ids = tokenizer(batch['text'], add_special_tokens=False)['input_ids']
+        return {'ids': ids, 'len': [len(x) for x in ids]}
 
     for name, lines in splits.items():
         dset = Dataset.from_dict({'text': lines}).map(
-            tokenize, remove_columns=['text'], desc=f'tokenizing {name}'
+            tokenize, batched=True, remove_columns=['text'], desc=f'tokenizing {name}'
         )
-        write_doc_split(dset, data_dir, name, total_batches=16)
+        write_doc_split(dset, data_dir, name, total_batches=min(256, len(lines)))
     write_meta(
         data_dir,
         tokenizer,
         extra={
             'target': 'last',
             'pad_id': 0,
-            'eval_splits': ['val', *test_splits],
+            'eval_splits': [s for s in files if s != 'train'],
         },
     )

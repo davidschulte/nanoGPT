@@ -60,7 +60,7 @@ All of the data logic lives in `dataloader.py`.
 
 ## Recall dataset
 
-`data/recall/*.txt`: lines like `y 4 n 2 b 1 ? n = 2`: key (a-z, unique per line) / value (0-9) pairs, then `?`, a query key, `=` and the value that followed it. The tokenizer drops the spaces (one token per symbol, no special tokens). `train.txt` has 1-16 pairs per line, and `prepare.py` holds out 2,000 random lines as `val` (short lines also occur in train as duplicates). `test_len{4,8,16,24}` have that many pairs. Inputs are at most 35 positions in train but 51 in `test_len24`, so with learned absolute position embeddings `test_len24` is an out-of-distribution length test. `block_size` must be >= 51 to keep it (the run script uses 64).
+`data/recall/*.txt`: lines like `y 4 n 2 b 1 ? n = 2`: key (a-z, unique per line) / value (0-9) pairs, then `?`, a query key, `=` and the value that followed it. The tokenizer drops the spaces (one token per symbol, no special tokens). `train.txt` (1M lines) has 1-16 pairs per line; `valid.txt` (2,000 lines, split `val`) is a separate split (only 1-2 pair lines also occur in train, since there are few of them). `test_len{4,8,16,24}` have that many pairs. Inputs are at most 35 positions in train but 51 in `test_len24`, so with learned absolute position embeddings `test_len24` is an out-of-distribution length test. `block_size` must be >= 51 to keep it (the run script uses 64).
 
 ## Known gaps
 
